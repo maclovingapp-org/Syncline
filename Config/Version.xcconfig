@@ -1,0 +1,11 @@
+// Syncline version and update settings.
+
+// User-visible version (CFBundleShortVersionString). Set for each release; never shown with a build number.
+MARKETING_VERSION = 1.0.0
+// Build number (CFBundleVersion). Release builds get theirs from Macloving.
+CURRENT_PROJECT_VERSION = 1
+
+// Sparkle EdDSA public key (generate_keys --account syncline; the private key is in the login keychain).
+// Never change it: shipped copies only accept updates signed with this key.
+// MaclovingKit supplies the feed (https://macloving.app/api/v1/apps/syncline/appcast.xml).
+SYNCLINE_SPARKLE_PUBLIC_KEY = XoLPM807qKtEFzM6vzxmc+8eHB9DVo5zAG4izfejZys=

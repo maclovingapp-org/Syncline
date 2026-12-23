@@ -1,0 +1,10 @@
+.DS_Store
+build/
+dist/
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+Packages/SynclineCore/.build/
+graphify-out/

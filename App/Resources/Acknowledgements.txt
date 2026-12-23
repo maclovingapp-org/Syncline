@@ -1,0 +1,8 @@
+Syncline uses these open-source components.
+
+Work Sans
+Copyright 2019 The Work Sans Project Authors (https://github.com/weiweihuanghuang/Work-Sans)
+Licensed under the SIL Open Font License, Version 1.1.
+
+Sparkle (through MaclovingKit)
+Copyright Andy Matuschak and the Sparkle Project contributors. MIT License.
