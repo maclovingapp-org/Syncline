@@ -106,7 +106,8 @@ final class AppModel {
             if old.left.path != task.left.path || old.right.path != task.right.path || old.mode != task.mode || old.filters != task.filters {
                 session(task.id).reset()
             }
-            if old.left.path != task.left.path || old.right.path != task.right.path {
+            // The same path on another disk is another folder: with the old memory, everything would look deleted.
+            if !old.left.isSameFolder(as: task.left) || !old.right.isSameFolder(as: task.right) {
                 SnapshotStore(paths: paths).delete(task.id)
                 session(task.id).strata = nil
             }
@@ -214,11 +215,13 @@ final class AppModel {
         session.phase = .checking
         session.tab = .changes
         let engine = engine
+        let run = UUID()
+        session.currentRun = run
         session.work = Task {
             do {
                 let prepared = try await engine.prepare(task) { progress in
                     Task { @MainActor in
-                        guard session.phase.isBusy else { return }
+                        guard session.currentRun == run, session.phase.isBusy else { return }
                         switch progress {
                         case .checking: session.phase = .checking
                         case let .scanning(left, right): session.phase = .scanning(left: left, right: right)
@@ -228,18 +231,23 @@ final class AppModel {
                     }
                 }
                 let strata = await Task.detached(priority: .userInitiated) { StrataModel.build(from: prepared) }.value
+                // Stopped meanwhile, perhaps with a new preview under way: that one owns the session and its lock now.
+                guard session.currentRun == run else { return }
                 session.prepared = prepared
                 session.strata = strata
                 session.phase = .preview
             } catch is CancellationError {
+                guard session.currentRun == run else { return }
                 session.phase = .idle
             } catch let failure as SyncFailure {
+                guard session.currentRun == run else { return }
                 if case let .notAvailable(_, message) = failure {
                     session.phase = .unavailable(message)
                 } else {
                     session.phase = .failed(failure.description)
                 }
             } catch {
+                guard session.currentRun == run else { return }
                 session.phase = .failed("\(error)")
             }
             if session.phase != .preview {

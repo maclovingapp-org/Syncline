@@ -12,8 +12,6 @@ configFiles:
 packages:
   SynclineCore:
     path: Packages/SynclineCore
-  # The local checkout (tag 0.6.0): this Mac's GitHub account can't read the private repository URL.
-  # Switch back to `url: https://github.com/maclovingapp-org/macloving-kit, from: 0.6.0` once it can (OWNER-TODO.md).
   MaclovingKit:
     url: https://github.com/maclovingapp-org/macloving-kit
     from: 1.0.0

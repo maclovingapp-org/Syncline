@@ -59,6 +59,10 @@ public struct FolderEndpoint: Codable, Sendable, Hashable {
     }
 
     public var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+
+    /// The same path on the same disk.
+    public func isSameFolder(as other: FolderEndpoint) -> Bool { path == other.path && volumeUUID == other.volumeUUID }
+
     public var displayName: String { url.lastPathComponent.isEmpty ? path : url.lastPathComponent }
 }
 

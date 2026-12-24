@@ -60,14 +60,25 @@ public enum FileOps {
 
     /// Copies one file or symlink to `destination`, which must not exist. Uses an APFS clone when both
     /// sides are on the same volume.
+    /// Stops part-way when the task is cancelled.
+    ///
+    /// The copy gets the dates the source had before the copy began: if the source is written to meanwhile, the
+    /// next comparison sees a different date and copies it again, instead of taking a mixed copy for a finished one.
     public static func copyItem(from source: URL, to destination: URL, clone: Bool) throws {
+        var before = stat()
+        guard lstat(source.path, &before) == 0 else { throw FileOpError.posix("Couldn't copy \(source.lastPathComponent)") }
         var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
         if clone { flags |= copyfile_flags_t(COPYFILE_CLONE) }
-        guard copyfile(source.path, destination.path, nil, flags) == 0 else {
+        let state = copyfile_state_alloc()
+        defer { copyfile_state_free(state) }
+        let stopWhenCancelled: copyfile_callback_t = { _, _, _, _, _, _ in Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE }
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(stopWhenCancelled, to: UnsafeRawPointer.self))
+        guard copyfile(source.path, destination.path, state, flags) == 0 else {
             let code = errno
+            if Task.isCancelled { throw CancellationError() }
             throw FileOpError.posix("Couldn't copy \(source.lastPathComponent)", code)
         }
-        try copyDates(from: source, to: destination)
+        try setDates(destination, created: before.st_birthtimespec, modified: before.st_mtimespec)
     }
 
     /// Creates a folder with the source folder's permissions, extended attributes and ACLs.
@@ -145,6 +156,11 @@ public enum FileOps {
     public static func renameExclusive(_ from: URL, to: URL) throws {
         guard renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
             let code = errno
+            // "photo.jpg" to "Photo.jpg" on a disk that ignores capitals: what's already there is the item itself.
+            if code == EEXIST, let a = lstatEntry(from), let b = lstatEntry(to), a.fileID == b.fileID, device(of: from) == device(of: to),
+               from.path.lowercased() == to.path.lowercased() {
+                return try rename(from, to: to)
+            }
             if code == ENOTSUP || code == EINVAL {
                 guard !exists(to) else { throw FileOpError.posix("Couldn't move \(from.lastPathComponent)", EEXIST) }
                 return try rename(from, to: to)
@@ -162,27 +178,44 @@ public enum FileOps {
         }
     }
 
-    /// SHA-256 of a file's data (hex). Reads in 1 MB pieces, so memory stays flat for large files.
+    /// SHA-256 of a file's data (hex). Reads in 1 MB pieces into one buffer, so memory stays flat for large files.
     public static func sha256(of url: URL) throws -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            throw FileOpError("Couldn't read \(url.lastPathComponent) to check it")
-        }
-        defer { try? handle.close() }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw FileOpError("Couldn't read \(url.lastPathComponent) to check it", code: errno) }
+        defer { close(fd) }
+        let size = 1 << 20
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        defer { buffer.deallocate() }
         var hasher = SHA256()
         while true {
             if Task.isCancelled { throw CancellationError() }
-            let data = try handle.read(upToCount: 1 << 20) ?? Data()
-            if data.isEmpty { break }
-            hasher.update(data: data)
+            let count = Darwin.read(fd, buffer, size)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FileOpError("Couldn't read \(url.lastPathComponent) to check it", code: errno)
+            }
+            if count == 0 { break }
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// A temporary name beside `destination` for a copy in progress. Never longer than 255 bytes.
-    public static func partialURL(for destination: URL) -> URL {
-        let token = UUID().uuidString.prefix(8)
+    /// With `replacing`, the name says it may hold the old version of a file (see `ReservedNames.replacedPrefix`).
+    public static func partialURL(for destination: URL, replacing: Bool = false) -> URL {
+        let prefix = (replacing ? ReservedNames.replacedPrefix : ReservedNames.partialPrefix) + UUID().uuidString.prefix(8) + "-"
         var name = destination.lastPathComponent
-        while (ReservedNames.partialPrefix + token + "-" + name).utf8.count > 250 { name.removeFirst() }
-        return destination.deletingLastPathComponent().appendingPathComponent("\(ReservedNames.partialPrefix)\(token)-\(name)")
+        while (prefix + name).utf8.count > 250 { name.removeFirst() }
+        return destination.deletingLastPathComponent().appendingPathComponent(prefix + name)
+    }
+
+    /// The path a leftover from `partialURL(for:replacing: true)` belongs to, or nil for an ordinary partial copy.
+    static func replacedPath(ofLeftover path: String) -> String? {
+        let name = (path as NSString).lastPathComponent
+        guard name.hasPrefix(ReservedNames.replacedPrefix) else { return nil }
+        let original = name.dropFirst(ReservedNames.replacedPrefix.count + 9)
+        guard !original.isEmpty else { return nil }
+        let folder = (path as NSString).deletingLastPathComponent
+        return folder.isEmpty ? String(original) : folder + "/" + original
     }
 }

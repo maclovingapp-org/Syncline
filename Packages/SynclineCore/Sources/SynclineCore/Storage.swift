@@ -77,7 +77,9 @@ public struct TaskStore: Sendable {
 
     public func load() throws -> [SyncTask] {
         let url = paths.tasksFile
-        guard let data = try? Data(contentsOf: url) else { return [] }
+        // No file means no tasks yet. A file that can't be read is an error, or the next save would replace it.
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data = try Data(contentsOf: url)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let probe = try? decoder.decode(FormatProbe.self, from: data), probe.format > Self.currentFormat {
@@ -92,9 +94,11 @@ public struct TaskStore: Sendable {
 
     public func save(_ tasks: [SyncTask]) throws {
         // Never overwrite a file from a newer version.
-        if let data = try? Data(contentsOf: paths.tasksFile),
-           let probe = try? JSONDecoder().decode(FormatProbe.self, from: data), probe.format > Self.currentFormat {
-            throw StoreError.newerFormat(file: paths.tasksFile.lastPathComponent, format: probe.format)
+        if FileManager.default.fileExists(atPath: paths.tasksFile.path) {
+            let data = try Data(contentsOf: paths.tasksFile)
+            if let probe = try? JSONDecoder().decode(FormatProbe.self, from: data), probe.format > Self.currentFormat {
+                throw StoreError.newerFormat(file: paths.tasksFile.lastPathComponent, format: probe.format)
+            }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

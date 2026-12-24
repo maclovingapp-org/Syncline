@@ -108,7 +108,14 @@ public final class Executor: @unchecked Sendable {
         // Leftovers from an interrupted run are partial copies: remove them first.
         for side in writableSides {
             for path in plan.partialFiles[side] ?? [] {
-                try? FileOps.remove(url(side, path))
+                if let original = FileOps.replacedPath(ofLeftover: path) {
+                    // The run stopped while a file was being replaced: this may be the only copy of its old version.
+                    if (try? archiver.archive(url(side, path), side: side, relativePath: original)) != nil {
+                        notes.append("Kept an earlier version of \(original) after an interrupted run")
+                    }
+                } else {
+                    try? FileOps.remove(url(side, path))
+                }
             }
         }
         for side in Side.allCases where !writableSides.contains(side) && !(plan.partialFiles[side] ?? []).isEmpty {
@@ -180,9 +187,9 @@ public final class Executor: @unchecked Sendable {
     private func perform(_ step: PlanStep, item: PlanItem) throws {
         switch step {
         case let .copy(from, path, kind):
-            try copy(from: from, path: path, kind: kind)
+            try copy(from: from, path: path, kind: kind, expected: from.other == .left ? item.left : item.right)
         case let .delete(on, path, kind):
-            try delete(on: on, path: path, kind: kind)
+            try delete(on: on, path: path, kind: kind, expected: on == .left ? item.left : item.right)
         case let .move(on, from, to):
             try FileOps.ensureParents(of: to, in: roots[on]!, sourceRoot: roots[on.other])
             try FileOps.renameExclusive(url(on, from), to: url(on, to))
@@ -193,8 +200,8 @@ public final class Executor: @unchecked Sendable {
             try FileOps.renameExclusive(url(.right, path), to: url(.right, conflictPath))
             touched[.right]![path] = .some(nil)
             record(.right, conflictPath)
-            try copy(from: .left, path: path, kind: item.kind)
-            try copy(from: .right, path: conflictPath, kind: item.kind)
+            try copy(from: .left, path: path, kind: item.kind, expected: nil)
+            try copy(from: .right, path: conflictPath, kind: item.kind, expected: nil)
         }
     }
 
@@ -217,7 +224,15 @@ public final class Executor: @unchecked Sendable {
         }
     }
 
-    private func copy(from source: Side, path: String, kind: EntryKind) throws {
+    /// A preview can sit on screen for hours. What's about to be replaced or deleted must still be what the
+    /// comparison saw; otherwise someone's newer work would be put away without them having seen it.
+    private func checkUnchanged(_ existing: FileEntry?, expected: FileEntry?, name: String, side: Side) throws {
+        guard let existing, existing.kind != .folder else { return }
+        if let expected, existing.matches(expected, tolerance: 2) { return }
+        throw FileOpError("\(name) changed on the \(side.title.lowercased()) after the comparison, so it was left alone")
+    }
+
+    private func copy(from source: Side, path: String, kind: EntryKind, expected: FileEntry?) throws {
         let destinationSide = source.other
         let sourceURL = url(source, path)
         let destinationURL = url(destinationSide, path)
@@ -226,6 +241,7 @@ public final class Executor: @unchecked Sendable {
         }
         try FileOps.ensureParents(of: path, in: roots[destinationSide]!, sourceRoot: roots[source])
         let existing = FileOps.lstatEntry(destinationURL)
+        try checkUnchanged(existing, expected: expected, name: destinationURL.lastPathComponent, side: destinationSide)
 
         if sourceEntry.kind == .folder {
             if let existing, existing.kind != .folder {
@@ -237,7 +253,7 @@ public final class Executor: @unchecked Sendable {
             return
         }
 
-        let partial = FileOps.partialURL(for: destinationURL)
+        var partial = FileOps.partialURL(for: destinationURL)
         do {
             try FileOps.copyItem(from: sourceURL, to: partial, clone: sameVolume)
             if sourceEntry.kind == .file {
@@ -254,6 +270,11 @@ public final class Executor: @unchecked Sendable {
             if Task.isCancelled { throw CancellationError() }
 
             if let existing {
+                // From here the temporary name can come to hold the old version; the name says so, in case the run
+                // is cut off before that version reaches the archive.
+                let marked = FileOps.partialURL(for: destinationURL, replacing: true)
+                try FileOps.rename(partial, to: marked)
+                partial = marked
                 // The Trash shows the name an item had when it was trashed, so there the old version goes first.
                 if archiver.destination != .trash, existing.kind == .file || existing.kind == .symlink,
                    sourceEntry.kind == existing.kind, FileOps.swap(partial, destinationURL) {
@@ -278,7 +299,8 @@ public final class Executor: @unchecked Sendable {
             throw error
         }
         record(destinationSide, path)
-        record(source, path)
+        // As it was before the copy: a change made during the copy is then seen as one next time.
+        touched[source]![path] = .some(sourceEntry)
     }
 
     /// The old version couldn't be archived: swaps it back into place, so the only copy of it is never deleted with
@@ -301,7 +323,7 @@ public final class Executor: @unchecked Sendable {
         var errorDescription: String? { message }
     }
 
-    private func delete(on side: Side, path: String, kind: EntryKind) throws {
+    private func delete(on side: Side, path: String, kind: EntryKind, expected: FileEntry?) throws {
         let target = url(side, path)
         guard let existing = FileOps.lstatEntry(target) else {
             touched[side]![path] = .some(nil)
@@ -323,6 +345,7 @@ public final class Executor: @unchecked Sendable {
             }
             return
         }
+        try checkUnchanged(existing, expected: expected, name: target.lastPathComponent, side: side)
         try archiver.archive(target, side: side, relativePath: path)
         touched[side]![path] = .some(nil)
     }

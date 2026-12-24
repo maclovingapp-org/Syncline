@@ -9,7 +9,8 @@ public final class FolderWatcher: @unchecked Sendable {
     private let settle: TimeInterval
     private let handler: @Sendable () -> Void
     private var pending: DispatchWorkItem?
-    private var suppressedUntil = Date.distantPast
+    private var isPaused = false
+    private var missedChanges = false
     public let paths: [String]
 
     public init(paths: [String], settleSeconds: Int, queue: DispatchQueue = DispatchQueue(label: "com.macloving.syncline.watcher"),
@@ -47,16 +48,29 @@ public final class FolderWatcher: @unchecked Sendable {
         pending?.cancel()
     }
 
-    /// Ignore events for a while (Syncline's own writes during and right after a run).
-    public func suppress(for seconds: TimeInterval) {
+    /// Holds events back while the task runs. Syncline's own writes are never reported (`IgnoreSelf`), so whatever
+    /// arrives now is someone else's change, possibly to a file the run has already passed.
+    public func pause() {
         queue.async {
-            self.suppressedUntil = Date().addingTimeInterval(seconds)
+            self.isPaused = true
             self.pending?.cancel()
         }
     }
 
+    /// Ends `pause()`. Changes made meanwhile start the usual quiet period, and then the task runs once more.
+    public func resume() {
+        queue.async {
+            self.isPaused = false
+            if self.missedChanges { self.schedule() }
+            self.missedChanges = false
+        }
+    }
+
     private func received() {
-        guard Date() >= suppressedUntil else { return }
+        if isPaused { missedChanges = true } else { schedule() }
+    }
+
+    private func schedule() {
         pending?.cancel()
         let work = DispatchWorkItem { [handler] in handler() }
         pending = work

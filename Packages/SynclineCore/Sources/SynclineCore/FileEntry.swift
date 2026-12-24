@@ -59,6 +59,7 @@ public struct ScanNote: Sendable, Hashable, Codable {
         case cloudPlaceholder
         case unreadable
         case permissionDenied
+        case nameCollision
     }
 
     public var path: String
@@ -74,6 +75,7 @@ public struct ScanNote: Sendable, Hashable, Codable {
         case .cloudPlaceholder: "Not downloaded from the cloud; skipped"
         case .unreadable: "Couldn't be read"
         case .permissionDenied: "macOS didn't allow Syncline to read it"
+        case .nameCollision: "Another item here has the same name in different capitals, and the other disk can't hold both; left alone"
         }
     }
 }
@@ -84,11 +86,19 @@ public struct ScanResult: Sendable {
     public var notes: [ScanNote]
     /// Leftover temporary files from an interrupted run (relative paths), cleaned up before the next run.
     public var partialFiles: [String]
+    /// Items that are there but aren't in `entries`, for a reason the other side may not share: unreadable, not
+    /// downloaded, hidden, or over a size limit. The comparison leaves them, and everything inside them, alone.
+    public var unlisted: Set<String> = []
 
     public init(entries: [String: FileEntry] = [:], notes: [ScanNote] = [], partialFiles: [String] = []) {
         self.entries = entries
         self.notes = notes
         self.partialFiles = partialFiles
+    }
+
+    mutating func leaveOut(_ path: String, _ reason: ScanNote.Reason) {
+        notes.append(ScanNote(path: path, reason: reason))
+        unlisted.insert(path)
     }
 
     public var fileCount: Int { entries.values.reduce(0) { $0 + ($1.kind == .folder ? 0 : 1) } }
@@ -98,6 +108,8 @@ public struct ScanResult: Sendable {
 /// Names Syncline itself writes, never synced.
 public enum ReservedNames {
     public static let partialPrefix = ".syncline-partial-"
+    /// A temporary name that may hold a file's old version (while it's being replaced), so it's never just deleted.
+    public static let replacedPrefix = partialPrefix + "old-"
     public static let innerArchiveFolder = ".Syncline Archive"
     public static let archiveSuffix = " (Syncline Archive)"
     /// System bookkeeping folders that are never synced.

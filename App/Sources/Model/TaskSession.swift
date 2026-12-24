@@ -63,6 +63,8 @@ final class TaskSession {
     private(set) var visibleItems: [PlanItem] = []
     var work: Task<Void, Never>?
     var lock: TaskLock?
+    /// Identifies the preview that's under way, so one that was stopped can't change what replaced it.
+    var currentRun: UUID?
 
     init(taskID: UUID) { self.taskID = taskID }
 
@@ -106,6 +108,7 @@ final class TaskSession {
     func reset() {
         work?.cancel()
         work = nil
+        currentRun = nil
         lock?.release()
         lock = nil
         prepared = nil

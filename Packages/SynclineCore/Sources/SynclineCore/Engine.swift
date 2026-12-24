@@ -12,6 +12,7 @@ public enum SyncFailure: Error, Sendable, Equatable, CustomStringConvertible {
     case alreadyRunning
     case scanFailed(Side, String)
     case snapshotUnreadable(String)
+    case overlappingFolders
 
     public var description: String {
         switch self {
@@ -19,6 +20,7 @@ public enum SyncFailure: Error, Sendable, Equatable, CustomStringConvertible {
         case .alreadyRunning: "This task is already running."
         case let .scanFailed(side, message): "Couldn't read the \(side.title.lowercased()) folder: \(message)"
         case let .snapshotUnreadable(message): message
+        case .overlappingFolders: "The two folders are the same, or one is inside the other. Pick two separate folders. Nothing was changed."
         }
     }
 }
@@ -65,6 +67,7 @@ public struct SyncEngine: Sendable {
         if let message = Self.unavailableMessage(task, availability) {
             throw SyncFailure.notAvailable(availability, message: message)
         }
+        if VolumeCheck.overlap(task.left, task.right) { throw SyncFailure.overlappingFolders }
         let base: Snapshot?
         do {
             base = try snapshots.load(task.id)
@@ -89,7 +92,8 @@ public struct SyncEngine: Sendable {
         }
 
         progress?(.comparing)
-        let planner = Planner(task: task)
+        var planner = Planner(task: task)
+        planner.caseInsensitiveSides = Set(Side.allCases.filter { VolumeCheck.ignoresCase(task.endpoint($0).url) })
         let planned = try planner.plan(taskID: task.id, left: left, right: right, base: base) { side, path in
             try FileOps.sha256(of: (side == .left ? leftURL : rightURL).appendingPathComponent(path))
         }
@@ -97,15 +101,23 @@ public struct SyncEngine: Sendable {
     }
 
     private static func scan(_ scanner: Scanner, _ url: URL, side: Side, progress: @escaping @Sendable (Int) -> Void) async throws -> ScanResult {
-        try await Task.detached(priority: .userInitiated) {
+        try await Self.offMain {
             do {
                 return try scanner.scan(root: url, progress: progress)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if case let ScanError.cannotOpen(reason) = error { throw SyncFailure.scanFailed(side, reason) }
                 throw SyncFailure.scanFailed(side, "\(error)")
             }
-        }.value
+        }
+    }
+
+    /// Runs work off the caller's actor and passes on a cancellation: a detached task doesn't hear of one by
+    /// itself, so Stop used to do nothing until the run was over.
+    private static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        let task = Task.detached(priority: .userInitiated) { try work() }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
     /// Runs a prepared plan (with the person's overrides), then saves the new memory and logs the run.
@@ -122,13 +134,19 @@ public struct SyncEngine: Sendable {
         status.update(task.id) { $0.phase = .syncing }
 
         let runDate = Date()
-        let result = await Task.detached(priority: .userInitiated) { () -> ExecutionResult in
+        let work = Task.detached(priority: .userInitiated) { () -> ExecutionResult in
             let executor = Executor(left: task.left.url, right: task.right.url, verify: task.comparison.verifyAfterCopy,
                                     archive: task.archive.destination, runDate: runDate) { progress?(.syncing($0)) }
             return executor.execute(plan, writableSides: Self.writableSides(plan))
-        }.value
+        }
+        var result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
 
         let cancelled = Task.isCancelled
+        // A disk that went away during the run leaves nothing to remember: every item on it looks deleted.
+        if !result.stoppedEarly, let message = Self.unavailableMessage(task, self.availability(of: task)) {
+            result.stoppedEarly = true
+            result.notes.append(message)
+        }
         if !result.stoppedEarly && !cancelled {
             saveMemory(prepared, result: result)
         }
@@ -161,12 +179,14 @@ public struct SyncEngine: Sendable {
         let planned = prepared.planned
         var finalState: [Side: [String: FileEntry]] = [.left: planned.left, .right: planned.right]
         for side in Side.allCases {
+            var goneFolders = PathSet()
             for (path, entry) in result.touched[side] ?? [:] {
-                let wasFolder = finalState[side]![path]?.kind == .folder
+                if finalState[side]![path]?.kind == .folder && entry?.kind != .folder { goneFolders.insert(path) }
                 if let entry { finalState[side]![path] = entry } else { finalState[side]!.removeValue(forKey: path) }
-                if wasFolder && entry?.kind != .folder {
-                    let prefix = path + "/"
-                    for key in finalState[side]!.keys where key.hasPrefix(prefix) { finalState[side]!.removeValue(forKey: key) }
+            }
+            if !goneFolders.isEmpty {
+                for key in Array(finalState[side]!.keys) where !goneFolders.paths.contains(key) && goneFolders.covers(key) {
+                    finalState[side]!.removeValue(forKey: key)
                 }
             }
         }
@@ -179,7 +199,7 @@ public struct SyncEngine: Sendable {
         records.reserveCapacity(max(finalState[.left]!.count, finalState[.right]!.count))
         let left = finalState[.left]!, right = finalState[.right]!
         func add(_ path: String) {
-            if unresolved.contains(path) {
+            if unresolved.contains(path) || planned.waiting.contains(path) || planned.held.covers(path) {
                 if let old = planned.base[path] { records[path] = old }
                 return
             }
@@ -188,6 +208,10 @@ public struct SyncEngine: Sendable {
         for path in left.keys { add(path) }
         for path in right.keys where left[path] == nil { add(path) }
         for path in unresolved where left[path] == nil && right[path] == nil { add(path) }
+        // What a scan couldn't list keeps its memory, so it isn't taken for new when it can be read again.
+        if !planned.held.isEmpty {
+            for path in planned.base.keys where records[path] == nil && planned.held.covers(path) { add(path) }
+        }
         try? snapshots.save(Snapshot(taskID: prepared.task.id, records: records))
     }
 
@@ -195,7 +219,6 @@ public struct SyncEngine: Sendable {
                        cancelled: Bool) -> RunRecord {
         var copied = 0, replaced = 0, deleted = 0, moved = 0, conflicts = 0, failed = 0, skipped = 0
         var problems: [String] = []
-        let itemsByID = Dictionary(uniqueKeysWithValues: plan.items.map { ($0.id, $0) })
         for item in plan.items {
             switch result.outcomes[item.id] {
             case .done?:
@@ -218,7 +241,6 @@ public struct SyncEngine: Sendable {
                 skipped += 1
             }
         }
-        _ = itemsByID
         for (side, notes) in plan.notes {
             for note in notes { problems.append("\(side.title): \(note.path): \(note.message)") }
         }

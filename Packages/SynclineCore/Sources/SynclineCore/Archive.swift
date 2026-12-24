@@ -156,13 +156,14 @@ public enum ArchiveBrowser {
         let root = task.endpoint(file.run.side).url
         let destination = root.appendingPathComponent(file.relativePath)
         try FileOps.ensureParents(of: file.relativePath, in: root, sourceRoot: nil)
-        if FileOps.exists(destination) {
-            let archiver = Archiver(roots: [.left: task.left.url, .right: task.right.url], destination: .archiveFolder, runDate: date)
-            try archiver.archive(destination, side: file.run.side, relativePath: file.relativePath)
-        }
+        // Copied first: if that fails, what's there now hasn't been touched.
         let partial = FileOps.partialURL(for: destination)
-        try FileOps.copyItem(from: file.url, to: partial, clone: true)
         do {
+            try FileOps.copyItem(from: file.url, to: partial, clone: true)
+            if FileOps.exists(destination) {
+                let archiver = Archiver(roots: [.left: task.left.url, .right: task.right.url], destination: .archiveFolder, runDate: date)
+                try archiver.archive(destination, side: file.run.side, relativePath: file.relativePath)
+            }
             try FileOps.renameExclusive(partial, to: destination)
         } catch {
             try? FileOps.remove(partial)

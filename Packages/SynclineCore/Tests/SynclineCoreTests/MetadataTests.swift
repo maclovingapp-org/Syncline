@@ -111,7 +111,10 @@ struct MetadataJourneyTests {
     @Test("Deleted files can go to the Trash instead of the archive folder")
     func trash() async throws {
         let f = try Fixture()
-        try f.write(.right, "trash-me-\(UUID().uuidString.prefix(6)).txt", "bye")
+        let name = "trash-me-\(UUID().uuidString.prefix(6)).txt"
+        // Don't leave test files in the person's Trash.
+        defer { unlink(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash/\(name)").path) }
+        try f.write(.right, name, "bye")
         let task = f.task(.mirror) { $0.archive.destination = .trash }
         let (_, record) = try await f.sync(task)
         #expect(record.outcome == .success && record.deleted == 1)

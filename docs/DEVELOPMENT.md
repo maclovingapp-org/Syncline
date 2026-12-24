@@ -22,7 +22,7 @@
 Packages/SynclineCore/
   Sources/SynclineCore/      the engine, no interface code
     SyncTask.swift           tasks, modes, filters, triggers, options
-    Scanner.swift            fts walk (off the main actor), filters, placeholders, partial files
+    Scanner.swift            folder walk (off the main actor; reports what it could not read), filters, placeholders, partial files
     Planner.swift            comparison: one-way, two-way three-way merge, moves by file ID, conflicts
     Plan.swift               the plan, overrides, counts, the mass-change guard, the memory records
     Executor.swift           copies, swaps, moves, deletes, archive, verification, progress, cancellation

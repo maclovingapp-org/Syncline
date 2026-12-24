@@ -181,13 +181,13 @@ public final class Scheduler {
         let (id, trigger) = queue.removeFirst()
         guard let task = tasks.first(where: { $0.id == id }) else { return runNext() }
         running = id
-        watchers[id]?.suppress(for: 3600)
+        watchers[id]?.pause()
         SynclineSignals.post(SynclineSignals.statusChanged, object: id.uuidString)
         let engine = engine
         Task { @MainActor in
             let record = await engine.runUnattended(task, trigger: trigger)
             self.running = nil
-            self.watchers[id]?.suppress(for: 5)
+            self.watchers[id]?.resume()
             SynclineSignals.post(SynclineSignals.statusChanged, object: id.uuidString)
             if let record { self.onRunFinished?(task, record) }
             self.armTimer()

@@ -53,6 +53,34 @@ struct PerformanceTests {
         print("PROFILE snapshot decoded \(decoded.records.count), resident \(Int(residentMegabytes())) MB")
     }
 
+    @Test("Scanning 100,000 files: bulk listing against one stat per file")
+    func scanSpeed() throws {
+        let f = try Fixture()
+        for folder in 0..<500 {
+            let dir = f.left.appendingPathComponent("Folder \(folder)/Sub")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in 0..<200 { close(open(dir.path + "/file \(file).dat", O_CREAT | O_WRONLY, 0o644)) }
+        }
+        let scanner = Scanner(filters: .standard)
+        _ = try scanner.scan(root: f.left)
+        for _ in 0..<4 {
+            for bulk in [true, false] {
+                let start = ContinuousClock.now
+                let count = try scanner.scan(root: f.left, reader: FolderReader(allowsBulk: bulk)).entries.count
+                print("PERF: scan of \(count) items, \(bulk ? "bulk" : "stat each"): \(ContinuousClock.now - start)")
+            }
+        }
+        let scan = try scanner.scan(root: f.left)
+        let base = PlannerScaleTests.memory(scan, scan)
+        for insensitive in [Set<Side>(), [.left, .right]] {
+            var planner = Planner(mode: .twoWay)
+            planner.caseInsensitiveSides = insensitive
+            let start = ContinuousClock.now
+            _ = try planner.plan(taskID: UUID(), left: scan, right: scan, base: base)
+            print("PERF: plan of 100,000 unchanged files, \(insensitive.isEmpty ? "names as they are" : "ignoring capitals"): \(ContinuousClock.now - start)")
+        }
+    }
+
     @Test("Compare 200,000 files on each side")
     func compare200k() async throws {
         let f = try Fixture()

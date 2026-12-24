@@ -52,7 +52,8 @@ enum SnapshotCodec {
             let savedAt = Date(timeIntervalSince1970: Double(bitPattern: try reader.read(UInt64.self)))
             let count = Int(try reader.read(UInt32.self))
             var records: [String: BaseRecord] = [:]
-            records.reserveCapacity(count)
+            // The count is only a claim: a damaged file mustn't reserve gigabytes.
+            records.reserveCapacity(min(count, buffer.count / 8))
             for _ in 0..<count {
                 let path = try reader.string()
                 let flags = try reader.read(UInt8.self)

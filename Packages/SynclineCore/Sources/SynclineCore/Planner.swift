@@ -8,6 +8,33 @@ public struct PlannedRun: Sendable {
     public var right: [String: FileEntry]
     /// The last run's memory, with the same moves applied.
     public var base: [String: BaseRecord]
+    /// Items a scan couldn't list (and everything inside them). They were left out of the plan and keep their old memory.
+    var held = PathSet()
+    /// Folders whose deletion waits for something inside them: they keep their old memory too.
+    var waiting: Set<String> = []
+}
+
+/// A set of paths that also covers everything inside them.
+struct PathSet: Sendable {
+    private(set) var paths: Set<String> = []
+    var isEmpty: Bool { paths.isEmpty }
+
+    init(_ paths: Set<String> = []) { self.paths = paths }
+
+    mutating func insert(_ path: String) { paths.insert(path) }
+
+    /// Whether `path`, or a folder it's in, is in the set.
+    func covers(_ path: String) -> Bool {
+        if paths.isEmpty { return false }
+        if paths.contains(path) { return true }
+        return Self.ancestors(of: path).contains { paths.contains($0) }
+    }
+
+    /// The folders `path` is in, nearest first.
+    static func ancestors(of path: String) -> UnfoldFirstSequence<String> {
+        func parent(_ path: String) -> String? { path.lastIndex(of: "/").map { String(path[..<$0]) } }
+        return sequence(first: parent(path) ?? "") { $0.isEmpty ? nil : parent($0) }
+    }
 }
 
 /// Compares two scans (and, for two-way and rename detection, the memory of the last run) and lists
@@ -17,6 +44,8 @@ public struct Planner: Sendable {
     public var tolerance: Double
     public var conflictPolicy: ConflictPolicy
     public var fullChecksum: Bool
+    /// Sides whose disk treats "Photo.jpg" and "photo.jpg" as the same name (nearly every Mac disk does).
+    public var caseInsensitiveSides: Set<Side> = []
 
     public init(task: SyncTask) {
         mode = task.mode
@@ -59,28 +88,54 @@ public struct Planner: Sendable {
         let isFirstRun = snapshot == nil
         var items: [PlanItem] = []
         var nextID = 0
+        var held = PathSet(leftScan.unlisted.union(rightScan.unlisted))
+        var collisions: [Side: [ScanNote]] = [:]
         func add(_ item: (Int) -> PlanItem) {
             items.append(item(nextID))
             nextID += 1
         }
 
+        // The usual case, nothing added, removed or renamed anywhere: every path is on both sides, so there are no
+        // spellings to match up and no moves to look for.
+        let everything = Set(left.keys).union(right.keys).union(base.keys)
+        let isSettled = everything.count == left.count && everything.count == right.count
+
+        // 0. The same item can be spelled with different capitals on each side.
+        let flexible: Side? = isSettled ? nil : caseInsensitiveSides.contains(.right) ? .right : caseInsensitiveSides.contains(.left) ? .left : nil
+        if let flexible {
+            let fixed = flexible.other
+            if !caseInsensitiveSides.contains(fixed) {
+                let clashing = Self.caseCollisions(fixed == .left ? left : right, keeping: flexible == .left ? left : right)
+                for path in clashing { held.insert(path) }
+                collisions[fixed] = clashing.map { ScanNote(path: $0, reason: .nameCollision) }
+            }
+            // Names the memory knows come first, so a change of capitals is still seen as a rename below.
+            if flexible == .right {
+                Self.respell(&right, like: base, unless: left)
+            } else {
+                Self.respell(&left, like: base, unless: right)
+            }
+        }
+
         // 1. Renames and moves, found by file ID against the last run's memory.
-        if !base.isEmpty {
+        if !base.isEmpty && !isSettled {
             let sources: [Side] = mode == .twoWay ? [.left, .right] : [.left]
             for source in sources {
-                let moves = detectMoves(source: source, left: left, right: right, base: base)
-                for move in moves {
+                // Folders before what moves into them.
+                let moves = detectMoves(source: source, left: left, right: right, base: base).sorted { Self.pathLess($0.to, $1.to) }
+                var destinationIndex: [String]?, baseIndex: [String]?
+                for move in moves where !held.covers(move.from) && !held.covers(move.to) {
                     let destination = source.other
                     // The move may sit inside a folder an earlier move already carried.
                     guard (destination == .left ? left : right)[move.from] != nil,
                           (destination == .left ? left : right)[move.to] == nil else { continue }
                     let entryBefore = (destination == .left ? left : right)[move.from]
                     if destination == .left {
-                        Self.rekey(&left, from: move.from, to: move.to)
+                        Self.rekey(&left, move, index: &destinationIndex)
                     } else {
-                        Self.rekey(&right, from: move.from, to: move.to)
+                        Self.rekey(&right, move, index: &destinationIndex)
                     }
-                    Self.rekey(&base, from: move.from, to: move.to)
+                    Self.rekey(&base, move, index: &baseIndex)
                     add { id in
                         PlanItem(id: id, path: move.to, fromPath: move.from, kind: move.kind, operation: .move, target: destination,
                                  left: destination == .left ? entryBefore : left[move.to],
@@ -90,13 +145,24 @@ public struct Planner: Sendable {
             }
         }
 
+        if let flexible {
+            let fixed = flexible == .right ? left : right
+            if flexible == .right { Self.respell(&right, like: fixed) } else { Self.respell(&left, like: fixed) }
+            Self.respell(&base, like: fixed)
+        }
+
         // 2. Everything else, path by path, folders before their contents.
-        var keys = Set(left.keys).union(right.keys)
-        if mode == .twoWay { keys.formUnion(base.keys) }
+        var keys = everything
+        if !isSettled {
+            keys = Set(left.keys).union(right.keys)
+            if mode == .twoWay { keys.formUnion(base.keys) }
+        }
         let sorted = keys.sorted(by: Self.pathLess)
 
         for path in sorted {
             if Task.isCancelled { throw CancellationError() }
+            // A side that couldn't list this item says nothing about it, least of all that it was deleted.
+            if held.covers(path) { continue }
             let l = left[path]
             let r = right[path]
             switch mode {
@@ -111,15 +177,16 @@ public struct Planner: Sendable {
             }
         }
 
-        items = Self.dropBlockedFolderDeletes(items)
+        let blocked = Self.blockedFolderDeletes(items, held: held)
+        items.removeAll { blocked.dropped.contains($0.id) }
 
         let plan = SyncPlan(
             taskID: taskID, mode: mode, items: items, isFirstRun: isFirstRun,
             leftFileCount: leftScan.fileCount, rightFileCount: rightScan.fileCount,
-            notes: [.left: leftScan.notes, .right: rightScan.notes],
+            notes: [.left: leftScan.notes + (collisions[.left] ?? []), .right: rightScan.notes + (collisions[.right] ?? [])],
             partialFiles: [.left: leftScan.partialFiles, .right: rightScan.partialFiles]
         )
-        return PlannedRun(plan: plan, left: left, right: right, base: base)
+        return PlannedRun(plan: plan, left: left, right: right, base: base, held: held, waiting: Set(blocked.byHeld))
     }
 
     // MARK: One-way (mirror and backup)
@@ -214,7 +281,14 @@ public struct Planner: Sendable {
     private func same(_ l: FileEntry, _ r: FileEntry, path: String, contentHash: ((Side, String) throws -> String)?) throws -> Bool {
         if l.kind != r.kind { return false }
         if fullChecksum, l.kind == .file, l.size == r.size, let contentHash {
-            return try contentHash(.left, path) == contentHash(.right, path)
+            do {
+                return try contentHash(.left, path) == contentHash(.right, path)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // One file that can't be read mustn't stop the whole comparison: go by size and date.
+                return l.matches(r, tolerance: tolerance)
+            }
         }
         return l.matches(r, tolerance: tolerance)
     }
@@ -244,47 +318,99 @@ public struct Planner: Sendable {
             return (path, before)
         }.sorted { Self.pathLess($0.0, $1.0) }
 
-        var movedPrefixes: [String] = []
+        var movedFolders = PathSet()
         for (path, before) in gone {
             // Inside a folder that already moves: carried along with it.
-            if movedPrefixes.contains(where: { path.hasPrefix($0 + "/") }) { continue }
+            if movedFolders.covers(path) { continue }
             guard !duplicateIDs.contains(before.fileID), let newPath = newByID[before.fileID],
                   let now = current[newPath], now.kind == before.kind else { continue }
             moves.append(Move(from: path, to: newPath, kind: before.kind))
-            if before.kind == .folder { movedPrefixes.append(path) }
+            if before.kind == .folder { movedFolders.insert(path) }
         }
         return moves
     }
 
-    /// Moves a key, and everything under it when it's a folder, to a new path.
-    static func rekey<Value>(_ map: inout [String: Value], from: String, to: String) {
+    /// Moves a key, and everything under it when it's a folder, to a new path. `index` holds the map's keys in
+    /// path order; it's made for the first folder, so hundreds of moved folders don't each search the whole map.
+    static func rekey<Value>(_ map: inout [String: Value], _ move: Move, index: inout [String]?) {
+        let from = move.from, to = move.to
         if let value = map.removeValue(forKey: from) { map[to] = value }
+        guard move.kind == .folder else { return }
         let prefix = from + "/"
-        let children = map.keys.filter { $0.hasPrefix(prefix) }
+        let children: [String]
+        if from.utf8.allSatisfy({ $0 < 0x80 }) {
+            if index == nil { index = map.keys.sorted(by: pathLess) }
+            let keys = index!
+            var low = 0, high = keys.count
+            while low < high {
+                let middle = (low + high) / 2
+                if pathLess(keys[middle], prefix) { low = middle + 1 } else { high = middle }
+            }
+            children = Array(keys[low...].prefix { $0.utf8.starts(with: prefix.utf8) })
+        } else {
+            // An accented name can be stored in two forms that compare equal but sort apart.
+            children = map.keys.filter { $0.hasPrefix(prefix) }
+        }
         for key in children {
-            let value = map.removeValue(forKey: key)!
+            guard let value = map.removeValue(forKey: key) else { continue }
             map[to + "/" + key.dropFirst(prefix.count)] = value
         }
     }
 
-    /// A folder is deleted only when everything inside it on that side is deleted too.
-    static func dropBlockedFolderDeletes(_ items: [PlanItem]) -> [PlanItem] {
-        let folderDeletes = items.filter { $0.kind == .folder && $0.operation == .delete }
-        guard !folderDeletes.isEmpty else { return items }
-        var deletedOn: [Side: Set<String>] = [.left: [], .right: []]
-        for item in items where item.operation == .delete { deletedOn[item.target]!.insert(item.path) }
-        var drop: Set<Int> = []
-        for folder in folderDeletes {
-            let prefix = folder.path + "/"
-            // Anything under the folder that stays on that side (copied in, replaced, in conflict) blocks it.
-            let blocked = items.contains { item in
-                guard item.path.hasPrefix(prefix) else { return false }
-                if item.operation == .delete { return item.target != folder.target }
-                return true
-            }
-            if blocked { drop.insert(folder.id) }
+    // MARK: Capitals
+
+    /// Renames keys of `map` that `model` spells with other capitals to the model's spelling.
+    static func respell<Value, Model>(_ map: inout [String: Value], like model: [String: Model], unless known: [String: FileEntry] = [:]) {
+        let odd = map.keys.filter { model[$0] == nil && known[$0] == nil }
+        guard !odd.isEmpty, !model.isEmpty else { return }
+        var spelling: [String: String] = [:]
+        for key in model.keys where map[key] == nil { spelling[key.lowercased()] = key }
+        guard !spelling.isEmpty else { return }
+        for key in odd {
+            guard let better = spelling[key.lowercased()], map[better] == nil, let value = map.removeValue(forKey: key) else { continue }
+            map[better] = value
         }
-        return items.filter { !drop.contains($0.id) }
+    }
+
+    /// Paths that a disk which ignores capitals can't hold next to another item: all but one of each group. The one
+    /// that's already on the other side is kept, otherwise the first.
+    static func caseCollisions(_ entries: [String: FileEntry], keeping other: [String: FileEntry]) -> [String] {
+        var groups: [String: [String]] = [:]
+        for path in entries.keys { groups[path.lowercased(), default: []].append(path) }
+        return groups.values.filter { $0.count > 1 }.flatMap { group -> [String] in
+            let sorted = group.sorted()
+            let kept = sorted.first { other[$0] != nil } ?? sorted[0]
+            return sorted.filter { $0 != kept }
+        }.sorted()
+    }
+
+    /// Folder deletions that can't happen because something inside the folder stays. `byHeld` are those kept only
+    /// because of items a scan couldn't list.
+    static func blockedFolderDeletes(_ items: [PlanItem], held: PathSet) -> (dropped: Set<Int>, byHeld: [String]) {
+        guard items.contains(where: { $0.kind == .folder && $0.operation == .delete }) else { return ([], []) }
+        // Every folder that has something staying in it, per side.
+        var staying: [Side: Set<String>] = [.left: [], .right: []]
+        func keep(_ path: String, on side: Side) {
+            for folder in PathSet.ancestors(of: path) where !staying[side]!.insert(folder).inserted { return }
+        }
+        for item in items {
+            // Anything that's copied in, replaced or in conflict stays; a deletion only leaves the other side alone.
+            if item.operation != .delete { keep(item.path, on: .left); keep(item.path, on: .right) } else { keep(item.path, on: item.target.other) }
+        }
+        var aroundHeld: Set<String> = []
+        for path in held.paths {
+            for folder in PathSet.ancestors(of: path) where !aroundHeld.insert(folder).inserted { break }
+        }
+        var dropped: Set<Int> = [], byHeld: [String] = []
+        for item in items where item.kind == .folder && item.operation == .delete {
+            if aroundHeld.contains(item.path) {
+                dropped.insert(item.id)
+                byHeld.append(item.path)
+            } else if staying[item.target]!.contains(item.path) {
+                dropped.insert(item.id)
+            }
+        }
+        return (dropped, byHeld)
     }
 }
 

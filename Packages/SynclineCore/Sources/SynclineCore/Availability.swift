@@ -93,6 +93,18 @@ public enum VolumeCheck {
         return .available
     }
 
+    /// Whether the two folders are the same, or one is inside the other, however their paths are written
+    /// (through links, or in other capitals).
+    public static func overlap(_ a: FolderEndpoint, _ b: FolderEndpoint) -> Bool {
+        guard let left = realpath(a.path, nil), let right = realpath(b.path, nil) else { return false }
+        defer { free(left); free(right) }
+        let x = String(cString: left), y = String(cString: right)
+        return x == y || x.hasPrefix(y == "/" ? y : y + "/") || y.hasPrefix(x == "/" ? x : x + "/")
+    }
+
+    /// Whether the folder's disk treats names that differ only in capitals as the same.
+    static func ignoresCase(_ url: URL) -> Bool { pathconf(url.path, _PC_CASE_SENSITIVE) == 0 }
+
     /// A path is a mount point when it's on a different device from its parent folder.
     static func isMountPoint(_ path: String) -> Bool {
         var st = stat()
